@@ -127,7 +127,7 @@ public class NodeLevelKeyCache {
         String indexName = key.getIndexName();
 
         // Get resolver from registry
-        KeyResolver resolver = ShardKeyResolverRegistry.getResolver(indexUuid, key.getShardId(), indexName);
+        KeyResolver resolver = ShardKeyResolverRegistry.getResolver(key);
         if (resolver == null) {
             throw new IllegalStateException("No resolver registered for shard: " + key);
         }
@@ -169,11 +169,22 @@ public class NodeLevelKeyCache {
      * @throws Exception if key loading fails
      */
     public Key get(String indexUuid, int shardId, String indexName) throws Exception {
-        Objects.requireNonNull(indexUuid, "indexUuid cannot be null");
-        Objects.requireNonNull(indexName, "indexName cannot be null");
+        return get(keyFor(indexUuid, shardId, indexName));
+    }
+
+    /**
+     * Gets the key cached under {@code key}, scope included, loading it through the resolver registered
+     * under the same key if necessary.
+     *
+     * @param key the shard's key
+     * @return the encryption key
+     * @throws Exception if key loading fails
+     */
+    public Key get(ShardCacheKey key) throws Exception {
+        Objects.requireNonNull(key, "key cannot be null");
 
         try {
-            return keyCache.get(new ShardCacheKey(indexUuid, shardId, indexName));
+            return keyCache.get(key);
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof Exception) {
@@ -193,9 +204,16 @@ public class NodeLevelKeyCache {
      * @param indexName the index name
      */
     public void evict(String indexUuid, int shardId, String indexName) {
-        Objects.requireNonNull(indexUuid, "indexUuid cannot be null");
-        Objects.requireNonNull(indexName, "indexName cannot be null");
-        keyCache.invalidate(new ShardCacheKey(indexUuid, shardId, indexName));
+        evict(keyFor(indexUuid, shardId, indexName));
+    }
+
+    /**
+     * Evicts the key cached under {@code key}, scope included.
+     *
+     * @param key the shard's key
+     */
+    public void evict(ShardCacheKey key) {
+        keyCache.invalidate(Objects.requireNonNull(key, "key cannot be null"));
     }
 
     /**
@@ -208,12 +226,18 @@ public class NodeLevelKeyCache {
      * @return true if key is cached and valid, false otherwise
      */
     public boolean isKeyPresentInCache(String indexUuid, int shardId, String indexName) {
-        Objects.requireNonNull(indexUuid, "indexUuid cannot be null");
-        Objects.requireNonNull(indexName, "indexName cannot be null");
+        return isKeyPresentInCache(keyFor(indexUuid, shardId, indexName));
+    }
 
-        ShardCacheKey key = new ShardCacheKey(indexUuid, shardId, indexName);
+    /**
+     * Checks if a key is cached (not expired) under {@code key}, scope included.
+     *
+     * @param key the shard's key
+     * @return true if key is cached and valid, false otherwise
+     */
+    public boolean isKeyPresentInCache(ShardCacheKey key) {
         // getIfPresent returns null if key is absent or expired
-        return keyCache.getIfPresent(key) != null;
+        return keyCache.getIfPresent(Objects.requireNonNull(key, "key cannot be null")) != null;
     }
 
     /**
@@ -231,10 +255,21 @@ public class NodeLevelKeyCache {
      * @throws Exception if refresh fails with the original exception for proper error classification
      */
     public boolean refreshKey(String indexUuid, int shardId, String indexName) throws Exception {
-        Objects.requireNonNull(indexUuid, "indexUuid cannot be null");
-        Objects.requireNonNull(indexName, "indexName cannot be null");
+        return refreshKey(keyFor(indexUuid, shardId, indexName));
+    }
 
-        ShardCacheKey cacheKey = new ShardCacheKey(indexUuid, shardId, indexName);
+    /**
+     * Refreshes the key cached under {@code cacheKey}, scope included; see
+     * {@link #refreshKey(String, int, String)}.
+     *
+     * @param cacheKey the shard's key
+     * @return true if refresh succeeded, false if key not in cache
+     * @throws Exception if refresh fails with the original exception for proper error classification
+     */
+    public boolean refreshKey(ShardCacheKey cacheKey) throws Exception {
+        Objects.requireNonNull(cacheKey, "cacheKey cannot be null");
+        String indexUuid = cacheKey.getIndexUuid();
+        String indexName = cacheKey.getIndexName();
 
         // Only refresh if key exists in cache
         if (keyCache.getIfPresent(cacheKey) == null) {
@@ -242,7 +277,7 @@ public class NodeLevelKeyCache {
         }
 
         // Get resolver and load new key
-        KeyResolver resolver = ShardKeyResolverRegistry.getResolver(indexUuid, shardId, indexName);
+        KeyResolver resolver = ShardKeyResolverRegistry.getResolver(cacheKey);
         if (resolver == null) {
             return false;
         }
@@ -254,6 +289,17 @@ public class NodeLevelKeyCache {
 
         healthMonitor.reportSuccess(indexUuid, indexName);
         return true;
+    }
+
+    /**
+     * The key under which the shard's resolver is registered (in any scope; see
+     * {@link ShardKeyResolverRegistry#getKey(String, int)}), or an unscoped key if it has none.
+     */
+    private static ShardCacheKey keyFor(String indexUuid, int shardId, String indexName) {
+        Objects.requireNonNull(indexUuid, "indexUuid cannot be null");
+        Objects.requireNonNull(indexName, "indexName cannot be null");
+        ShardCacheKey registered = ShardKeyResolverRegistry.getKey(indexUuid, shardId);
+        return registered != null ? registered : new ShardCacheKey(indexUuid, shardId, indexName);
     }
 
     /**

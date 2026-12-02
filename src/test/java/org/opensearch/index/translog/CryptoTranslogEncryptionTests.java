@@ -61,7 +61,9 @@ public class CryptoTranslogEncryptionTests extends OpenSearchTestCase {
         resolverCacheField.setAccessible(true);
         @SuppressWarnings("unchecked")
         ConcurrentMap<ShardCacheKey, KeyResolver> resolverCache = (ConcurrentMap<ShardCacheKey, KeyResolver>) resolverCacheField.get(null);
-        resolverCache.put(new ShardCacheKey(indexUuid, shardId, "test-index"), resolver);
+        // Under the resolver's own key, scoped to its index directory, as the registry would.
+        resolverCache
+            .put(resolver instanceof DefaultKeyResolver d ? d.cacheKey() : new ShardCacheKey(indexUuid, shardId, "test-index"), resolver);
     }
 
     @Override
