@@ -4,8 +4,11 @@
  */
 package org.opensearch.index.store.key;
 
+import java.nio.file.Path;
 import java.security.Provider;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,7 +25,10 @@ import org.opensearch.common.crypto.MasterKeyProvider;
  * for the same shard simultaneously.
  * 
  * <p>Uses shard-level granularity (indexUuid + shardId) for precise lifecycle management
- * and cache isolation between shards.
+ * and cache isolation between shards. Each entry is also scoped to the node-local index directory
+ * holding the keyfile ({@link ShardCacheKey#scopeOf}), so nodes sharing a JVM, as in internal-cluster
+ * tests, have separate resolvers, and a node that no longer holds an index can drop its own with
+ * {@link #removeResolvers(Path)}.
  * 
  * <p>Index-level locking ensures that when multiple shards of the same index are created
  * concurrently, only one thread initializes the shared index-level keyfile.
@@ -71,7 +77,7 @@ public class ShardKeyResolverRegistry {
         int shardId,
         String indexName
     ) {
-        ShardCacheKey key = new ShardCacheKey(indexUuid, shardId, indexName);
+        ShardCacheKey key = new ShardCacheKey(indexUuid, shardId, indexName, ShardCacheKey.scopeOf(indexDirectory));
 
         // Get or create index-level lock object for this index
         // This ensures all shards of the same index synchronize on the same lock
@@ -95,7 +101,8 @@ public class ShardKeyResolverRegistry {
     }
 
     /**
-     * Gets the cached resolver for the specified shard.
+     * Gets the cached resolver for the specified shard, in any scope. On a node with its own JVM there is
+     * at most one; when nodes share a JVM, this returns any one of theirs.
      *
      * @param indexUuid the unique identifier for the index
      * @param shardId   the shard ID
@@ -103,13 +110,45 @@ public class ShardKeyResolverRegistry {
      * @return the KeyResolver instance for this shard, or null if none exists
      */
     public static KeyResolver getResolver(String indexUuid, int shardId, String indexName) {
-        return resolverCache.get(new ShardCacheKey(indexUuid, shardId, indexName));
+        for (Map.Entry<ShardCacheKey, KeyResolver> entry : resolverCache.entrySet()) {
+            if (entry.getKey().getShardId() == shardId && entry.getKey().getIndexUuid().equals(indexUuid)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     /**
-     * Removes the cached resolver for the specified shard.
-     * This should be called when a shard is closed to prevent memory leaks.
-     * Also evicts the key from the node-level cache.
+     * Gets the key, scope included, under which a resolver for the specified shard is registered, in any
+     * scope (see {@link #getResolver(String, int, String)}).
+     *
+     * @param indexUuid the unique identifier for the index
+     * @param shardId   the shard ID
+     * @return the registered key, or null if none exists
+     */
+    public static ShardCacheKey getKey(String indexUuid, int shardId) {
+        for (ShardCacheKey key : resolverCache.keySet()) {
+            if (key.getShardId() == shardId && key.getIndexUuid().equals(indexUuid)) {
+                return key;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Gets the cached resolver registered under {@code key}, scope included.
+     *
+     * @param key the shard's key
+     * @return the KeyResolver instance, or null if none exists
+     */
+    public static KeyResolver getResolver(ShardCacheKey key) {
+        return resolverCache.get(key);
+    }
+
+    /**
+     * Removes the cached resolvers for the specified shard, in every scope (on every node sharing this
+     * JVM), and evicts their keys from the node-level cache. To remove one node's entries, use
+     * {@link #removeResolvers(Path)}.
      * Cleans up the index-level lock if this was the last shard for the index.
      *
      * @param indexUuid the unique identifier for the index
@@ -118,23 +157,68 @@ public class ShardKeyResolverRegistry {
      * @return the removed resolver, or null if no resolver was cached for this shard
      */
     public static KeyResolver removeResolver(String indexUuid, int shardId, String indexName) {
-        ShardCacheKey key = new ShardCacheKey(indexUuid, shardId, indexName);
+        KeyResolver removed = null;
+        for (ShardCacheKey key : List.copyOf(resolverCache.keySet())) {
+            if (key.getShardId() == shardId && key.getIndexUuid().equals(indexUuid)) {
+                KeyResolver resolver = removeResolver(key);
+                if (resolver != null) {
+                    removed = resolver;
+                }
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Removes the resolver registered under {@code key} and evicts its key from the node-level cache.
+     *
+     * @param key the shard's key, scope included
+     * @return the removed resolver, or null if none was registered
+     */
+    public static KeyResolver removeResolver(ShardCacheKey key) {
         KeyResolver removed = resolverCache.remove(key);
         if (removed != null) {
             // Evict from node-level cache when shard is removed
             try {
-                NodeLevelKeyCache.getInstance().evict(indexUuid, shardId, indexName);
+                NodeLevelKeyCache.getInstance().evict(key);
             } catch (IllegalStateException e) {
                 logger.debug("Could not evict from NodeLevelKeyCache: {}", e.getMessage());
             }
 
             // Clean up index lock if no more shards remain for this index
             // This prevents memory leaks from accumulating lock objects
+            String indexUuid = key.getIndexUuid();
             synchronized (indexInitLocks) {
                 boolean hasOtherShards = resolverCache.keySet().stream().anyMatch(k -> k.getIndexUuid().equals(indexUuid));
                 if (!hasOtherShards) {
                     indexInitLocks.remove(indexUuid);
                 }
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Removes every resolver whose keyfile is in the index directory {@code indexPath}, and evicts their
+     * keys: the entries of one node for one index. Called when the index leaves the node, so that a shard
+     * of it allocated to the node later gets a new resolver, which reads or writes the keyfile in the
+     * directory that shard uses.
+     *
+     * @param indexPath the node-local index directory
+     * @return the number of resolvers removed
+     */
+    public static int removeResolvers(Path indexPath) {
+        String scope = ShardCacheKey.scopeOf(indexPath);
+        List<ShardCacheKey> keys = new ArrayList<>();
+        for (ShardCacheKey key : resolverCache.keySet()) {
+            if (key.getScope().equals(scope)) {
+                keys.add(key);
+            }
+        }
+        int removed = 0;
+        for (ShardCacheKey key : keys) {
+            if (removeResolver(key) != null) {
+                removed++;
             }
         }
         return removed;
@@ -172,7 +256,7 @@ public class ShardKeyResolverRegistry {
      * @return true if a resolver is cached for this shard, false otherwise
      */
     public static boolean hasResolver(String indexUuid, int shardId, String indexName) {
-        return resolverCache.containsKey(new ShardCacheKey(indexUuid, shardId, indexName));
+        return getResolver(indexUuid, shardId, indexName) != null;
     }
 
     /**
@@ -204,12 +288,23 @@ public class ShardKeyResolverRegistry {
      * @return any shard ID for this index, or -1 if no shards exist on this node
      */
     public static int getAnyShardIdForIndex(String indexUuid) {
+        ShardCacheKey key = getAnyKeyForIndex(indexUuid);
+        return key == null ? -1 : key.getShardId();
+    }
+
+    /**
+     * Gets the key, scope included, of any resolver registered for the specified index on this node.
+     *
+     * @param indexUuid the unique identifier for the index
+     * @return any registered key for this index, or null if no shards exist on this node
+     */
+    public static ShardCacheKey getAnyKeyForIndex(String indexUuid) {
         for (ShardCacheKey key : resolverCache.keySet()) {
             if (key.getIndexUuid().equals(indexUuid)) {
-                return key.getShardId();  // Return first match - all shards share same master key
+                return key;  // Return first match - all shards share same master key
             }
         }
-        return -1;  // No shards for this index on this node
+        return null;  // No shards for this index on this node
     }
 
     /**

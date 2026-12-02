@@ -442,22 +442,26 @@ public class MasterKeyHealthMonitor {
                         continue;
                     }
 
-                    // Get any shard ID for cache operations
-                    int shardId = ShardKeyResolverRegistry.getAnyShardIdForIndex(indexUuid);
+                    // Any registered shard's key for cache operations (all shards share the same master key)
+                    ShardCacheKey cacheKey = ShardKeyResolverRegistry.getAnyKeyForIndex(indexUuid);
+                    if (cacheKey == null) {
+                        failureTracker.remove(indexUuid);
+                        continue;
+                    }
 
                     // Try to recover the key (refresh if cached, reload if expired)
                     boolean keyRecovered = false;
 
                     try {
                         // Step 1: Try to refresh the key in cache (avoids reload storm for cached keys)
-                        boolean refreshed = NodeLevelKeyCache.getInstance().refreshKey(indexUuid, shardId, indexName);
+                        boolean refreshed = NodeLevelKeyCache.getInstance().refreshKey(cacheKey);
 
                         if (refreshed) {
                             // Key was in cache and successfully refreshed
                             keyRecovered = true;
                         } else {
                             // Key not in cache (expired), try loading it from scratch
-                            NodeLevelKeyCache.getInstance().get(indexUuid, shardId, indexName);
+                            NodeLevelKeyCache.getInstance().get(cacheKey);
                             keyRecovered = true;
                         }
 
@@ -489,9 +493,9 @@ public class MasterKeyHealthMonitor {
                     // Check if key is still cached (not expired)
                     // We should only apply blocks if the cached key has expired or doesn't exist
                     boolean keyInCache = false;
-                    if (resolver != null) {
-                        int shardId = ShardKeyResolverRegistry.getAnyShardIdForIndex(indexUuid);
-                        keyInCache = NodeLevelKeyCache.getInstance().isKeyPresentInCache(indexUuid, shardId, indexName);
+                    ShardCacheKey cacheKey = resolver != null ? ShardKeyResolverRegistry.getAnyKeyForIndex(indexUuid) : null;
+                    if (cacheKey != null) {
+                        keyInCache = NodeLevelKeyCache.getInstance().isKeyPresentInCache(cacheKey);
                     }
 
                     FailureState state = failureTracker.get(indexUuid);

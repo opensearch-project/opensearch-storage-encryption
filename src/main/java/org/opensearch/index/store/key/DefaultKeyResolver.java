@@ -41,6 +41,8 @@ public class DefaultKeyResolver implements KeyResolver {
     private final Directory directory;
     private final MasterKeyProvider keyProvider;
     private final int shardId;
+    /** This resolver's entry in the registry and the node-level key cache, scoped to its index directory. */
+    private final ShardCacheKey cacheKey;
 
     private static final String KEY_FILE = "keyfile";
     private static final String KEY_FILE_TEMP_SUFFIX = "tmp";
@@ -70,7 +72,18 @@ public class DefaultKeyResolver implements KeyResolver {
         this.directory = directory;
         this.keyProvider = keyProvider;
         this.shardId = shardId;
+        this.cacheKey = new ShardCacheKey(indexUuid, shardId, indexName, ShardCacheKey.scopeOf(directory));
         initialize(shardId);
+    }
+
+    /**
+     * This resolver's key in {@link ShardKeyResolverRegistry} and {@link NodeLevelKeyCache}, scoped to the
+     * index directory holding its keyfile.
+     *
+     * @return the key
+     */
+    public ShardCacheKey cacheKey() {
+        return cacheKey;
     }
 
     /**
@@ -177,7 +190,7 @@ public class DefaultKeyResolver implements KeyResolver {
     @Override
     public Key getDataKey() {
         try {
-            return NodeLevelKeyCache.getInstance().get(indexUuid, shardId, indexName);
+            return NodeLevelKeyCache.getInstance().get(cacheKey);
         } catch (Exception e) {
             // If it's already a KeyCacheException with clean message, just rethrow
             if (e instanceof KeyCacheException) {

@@ -5,6 +5,7 @@
 package org.opensearch.index.store;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -25,6 +26,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.SettingsFilter;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.env.NodeEnvironment;
@@ -287,39 +289,42 @@ public class CryptoDirectoryPlugin extends Plugin implements IndexStorePlugin, E
                  */
                 @Override
                 public void afterIndexRemoved(Index index, IndexSettings idxSettings, IndexRemovalReason reason) {
-                    if (reason != IndexRemovalReason.DELETED) {
+                    // DELETED: the index is gone. NO_LONGER_ASSIGNED: its last shard left this node, which
+                    // then deletes the index directory, keyfile included. Either way, drop what this node
+                    // holds for it, so a shard of the index allocated here later starts from scratch: a new
+                    // resolver reads the keyfile if the directory is still there, or writes a new one.
+                    if (reason != IndexRemovalReason.DELETED && reason != IndexRemovalReason.NO_LONGER_ASSIGNED) {
                         return;
+                    }
+                    if (nodeEnvironment == null) {
+                        return;
+                    }
+                    List<Path> indexPaths = new ArrayList<>(Arrays.asList(nodeEnvironment.indexPaths(index)));
+                    if (idxSettings.hasCustomDataPath()) {
+                        Path shardPath = nodeEnvironment.resolveCustomLocation(idxSettings.customDataPath(), new ShardId(index, 0));
+                        indexPaths.add(shardPath.getParent());
                     }
 
                     BlockCache<?> cache = CryptoDirectoryFactory.getSharedBlockCache();
-                    if (cache != null && nodeEnvironment != null) {
-                        for (Path indexPath : nodeEnvironment.indexPaths(index)) {
+                    if (cache != null) {
+                        for (Path indexPath : indexPaths) {
                             cache.invalidateByPathPrefix(indexPath);
                         }
                     }
 
-                    // Invalidate FD cache entries for all files in the deleted index
+                    // Invalidate FD cache entries for all files in the index
                     FileChannelCache fdCache = CryptoDirectoryFactory.getSharedFileChannelCache();
-                    if (fdCache != null && nodeEnvironment != null) {
-                        for (Path indexPath : nodeEnvironment.indexPaths(index)) {
+                    if (fdCache != null) {
+                        for (Path indexPath : indexPaths) {
                             fdCache.invalidateByPathPrefix(indexPath);
                         }
                     }
 
-                    /*
-                    * The resolvers should be removed only when the index is actually deleted (DELETED reason).
-                    * We should NOT remove resolvers when shards are relocated (NO_LONGER_ASSIGNED) or during
-                    * node restarts, as other nodes may still need the resolver for their shards.
-                    * 
-                    * This prevents race conditions during:
-                    * - Shard relocation between nodes
-                    * - Node restarts with replica recovery
-                    * - Cluster topology changes
-                    * */
-                    int nShards = idxSettings.getNumberOfShards();
-                    for (int i = 0; i < nShards; i++) {
-                        ShardKeyResolverRegistry.removeResolver(index.getUUID(), i, index.getName());
-                        NodeLevelKeyCache.getInstance().evict(index.getUUID(), i, index.getName());
+                    // Remove this node's resolvers for the index and evict their keys. They're scoped to the
+                    // node's index directories, so other nodes' copies of the index, including nodes sharing
+                    // this JVM in internal-cluster tests, keep theirs.
+                    for (Path indexPath : indexPaths) {
+                        ShardKeyResolverRegistry.removeResolvers(indexPath);
                     }
                 }
             });
