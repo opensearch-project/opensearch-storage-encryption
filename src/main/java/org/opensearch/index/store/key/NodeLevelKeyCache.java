@@ -284,9 +284,14 @@ public class NodeLevelKeyCache {
 
         Key newKey = ((DefaultKeyResolver) resolver).loadKeyFromMasterKeyProvider();
 
-        // Update cache with new key
-        keyCache.put(cacheKey, newKey);
+        // Publish the key only if the resolver it came from is still the one registered for this shard,
+        // checked atomically with the cache entry. Cleanup removes the resolver and then evicts its key
+        // (ShardKeyResolverRegistry#removeResolver); a refresh that was loading meanwhile must not put
+        // that key back, or a copy of the index that returns to this node, with a new resolver and
+        // keyfile but the same cache key, would be served the old key.
+        keyCache.asMap().computeIfPresent(cacheKey, (k, cached) -> ShardKeyResolverRegistry.getResolver(k) == resolver ? newKey : cached);
 
+        // The key provider answered, so report success even if the shard left meanwhile.
         healthMonitor.reportSuccess(indexUuid, indexName);
         return true;
     }
