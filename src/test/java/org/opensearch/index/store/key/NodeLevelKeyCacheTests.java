@@ -6,6 +6,7 @@ package org.opensearch.index.store.key;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -429,5 +430,103 @@ public class NodeLevelKeyCacheTests extends OpenSearchTestCase {
         } catch (IllegalArgumentException e) {
             assertNotNull("Exception message should be present", e.getMessage());
         }
+    }
+
+    /**
+     * A refresh still loading when the shard's resolver is removed and its key evicted must not put
+     * that key back: a resolver registered later under the same cache key, for a copy of the index
+     * that returned to the node, would otherwise be served the old key instead of its keyfile's.
+     */
+    public void testRefreshDoesNotRestoreKeyEvictedWhileLoading() throws Exception {
+        Settings settings = Settings.EMPTY;
+        MasterKeyHealthMonitor.initialize(settings, mockClient, mockClusterService);
+        NodeLevelKeyCache.initialize(settings, MasterKeyHealthMonitor.getInstance());
+        NodeLevelKeyCache cache = NodeLevelKeyCache.getInstance();
+        ShardCacheKey key = new ShardCacheKey(TEST_INDEX_UUID, TEST_SHARD_ID, "test-index");
+        Key returningKey = new SecretKeySpec(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, "AES");
+
+        registerMockResolver(TEST_INDEX_UUID, TEST_SHARD_ID);
+        assertSame(testKey1, cache.get(key));
+
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(mockResolver.loadKeyFromMasterKeyProvider()).thenAnswer(invocation -> {
+            loading.countDown();
+            assertTrue(release.await(30, TimeUnit.SECONDS));
+            return testKey1;
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            java.util.concurrent.Future<Boolean> refresh = executor.submit(() -> cache.refreshKey(key));
+            assertTrue(loading.await(30, TimeUnit.SECONDS));
+
+            // The index leaves the node while the refresh is loading: resolver removed, key evicted.
+            assertNotNull(ShardKeyResolverRegistry.removeResolver(key));
+            assertEquals(0, cache.size());
+
+            release.countDown();
+            assertTrue(refresh.get(30, TimeUnit.SECONDS));
+            assertEquals("the evicted key must stay evicted", 0, cache.size());
+
+            // A copy of the index returns: a new resolver under the same cache key loads the new keyfile's key.
+            DefaultKeyResolver returning = mock(DefaultKeyResolver.class);
+            when(returning.loadKeyFromMasterKeyProvider()).thenReturn(returningKey);
+            registerResolver(key, returning);
+            assertSame(returningKey, cache.get(key));
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * A refresh that finishes after a new resolver has replaced the one it loaded from leaves the new
+     * resolver's key in place.
+     */
+    public void testRefreshDoesNotReplaceKeyOfReturningResolver() throws Exception {
+        Settings settings = Settings.EMPTY;
+        MasterKeyHealthMonitor.initialize(settings, mockClient, mockClusterService);
+        NodeLevelKeyCache.initialize(settings, MasterKeyHealthMonitor.getInstance());
+        NodeLevelKeyCache cache = NodeLevelKeyCache.getInstance();
+        ShardCacheKey key = new ShardCacheKey(TEST_INDEX_UUID, TEST_SHARD_ID, "test-index");
+        Key returningKey = new SecretKeySpec(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, "AES");
+
+        registerMockResolver(TEST_INDEX_UUID, TEST_SHARD_ID);
+        assertSame(testKey1, cache.get(key));
+
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(mockResolver.loadKeyFromMasterKeyProvider()).thenAnswer(invocation -> {
+            loading.countDown();
+            assertTrue(release.await(30, TimeUnit.SECONDS));
+            return testKey1;
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            java.util.concurrent.Future<Boolean> refresh = executor.submit(() -> cache.refreshKey(key));
+            assertTrue(loading.await(30, TimeUnit.SECONDS));
+
+            assertNotNull(ShardKeyResolverRegistry.removeResolver(key));
+            DefaultKeyResolver returning = mock(DefaultKeyResolver.class);
+            when(returning.loadKeyFromMasterKeyProvider()).thenReturn(returningKey);
+            registerResolver(key, returning);
+            assertSame(returningKey, cache.get(key));
+
+            release.countDown();
+            assertTrue(refresh.get(30, TimeUnit.SECONDS));
+            assertSame(returningKey, cache.get(key));
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @SuppressForbidden(reason = "Test needs to register a resolver in ShardKeyResolverRegistry")
+    private void registerResolver(ShardCacheKey key, KeyResolver resolver) throws Exception {
+        Field resolverCacheField = ShardKeyResolverRegistry.class.getDeclaredField("resolverCache");
+        resolverCacheField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        ConcurrentMap<ShardCacheKey, KeyResolver> resolverCache = (ConcurrentMap<ShardCacheKey, KeyResolver>) resolverCacheField.get(null);
+        resolverCache.put(key, resolver);
     }
 }
