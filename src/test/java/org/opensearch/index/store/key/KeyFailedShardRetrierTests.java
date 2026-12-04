@@ -20,7 +20,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.opensearch.Version;
-import org.opensearch.action.admin.cluster.reroute.ClusterRerouteRequest;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateUpdateTask;
@@ -29,6 +28,7 @@ import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.RerouteService;
 import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.ShardRoutingState;
@@ -36,15 +36,13 @@ import org.opensearch.cluster.routing.TestShardRouting;
 import org.opensearch.cluster.routing.UnassignedInfo;
 import org.opensearch.cluster.service.ClusterApplierService;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.Priority;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.store.key.KeyFailedShardRetrier.ShardCopy;
 import org.opensearch.test.OpenSearchTestCase;
-import org.opensearch.transport.client.AdminClient;
-import org.opensearch.transport.client.Client;
-import org.opensearch.transport.client.ClusterAdminClient;
 
 public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
 
@@ -314,7 +312,7 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
         final AtomicBoolean rerouteFails = new AtomicBoolean(false);
         final List<ClusterStateUpdateTask> pending = new ArrayList<>();
         final List<List<ShardCopy>> resets = new ArrayList<>();
-        final List<ClusterRerouteRequest> reroutes = new ArrayList<>();
+        final List<String> reroutes = new ArrayList<>();
         final KeyFailedShardRetrier retrier;
 
         @SuppressWarnings("unchecked")
@@ -328,26 +326,22 @@ public class KeyFailedShardRetrierTests extends OpenSearchTestCase {
                 pending.add(invocation.getArgument(1));
                 return null;
             }).when(clusterService).submitStateUpdateTask(anyString(), any(ClusterStateUpdateTask.class));
-            ClusterAdminClient clusterAdmin = mock(ClusterAdminClient.class);
+            RerouteService rerouteService = mock(RerouteService.class);
+            when(clusterService.getRerouteService()).thenReturn(rerouteService);
             doAnswer(invocation -> {
-                ClusterRerouteRequest request = invocation.getArgument(0);
-                assertFalse("must not reset every failed shard", request.isRetryFailed());
-                reroutes.add(request);
-                ActionListener<?> listener = invocation.getArgument(1);
+                reroutes.add(invocation.getArgument(0));
+                ActionListener<ClusterState> listener = invocation.getArgument(2);
                 if (rerouteFails.get()) {
                     listener.onFailure(new IllegalStateException("cluster manager not available"));
+                } else {
+                    listener.onResponse(state.get());
                 }
                 return null;
-            }).when(clusterAdmin).reroute(any(ClusterRerouteRequest.class), any());
-            Client client = mock(Client.class);
-            AdminClient admin = mock(AdminClient.class);
-            when(client.admin()).thenReturn(admin);
-            when(admin.cluster()).thenReturn(clusterAdmin);
+            }).when(rerouteService).reroute(anyString(), any(Priority.class), any());
             retrier = new KeyFailedShardRetrier(
                 true,
                 TimeValue.timeValueSeconds(1),
                 TimeValue.timeValueSeconds(1),
-                client,
                 clusterService,
                 now::get
             );

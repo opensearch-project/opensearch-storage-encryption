@@ -231,7 +231,7 @@ public class CryptoDirectoryPlugin extends Plugin implements IndexStorePlugin, E
         MasterKeyHealthMonitor.start();
 
         // On the elected cluster manager, retry shards that ran out of allocation retries on a key error
-        keyFailedShardRetrier = new KeyFailedShardRetrier(environment.settings(), client, clusterService);
+        keyFailedShardRetrier = new KeyFailedShardRetrier(environment.settings(), clusterService);
         keyFailedShardRetrier.start();
 
         // Pool resources are lazily initialized on first cryptofs shard creation

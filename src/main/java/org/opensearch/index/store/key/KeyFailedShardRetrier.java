@@ -20,7 +20,6 @@ import java.util.function.LongSupplier;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.action.admin.cluster.reroute.ClusterRerouteRequest;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateUpdateTask;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -40,7 +39,6 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexModule;
 import org.opensearch.index.store.CryptoDirectoryFactory;
-import org.opensearch.transport.client.Client;
 
 /**
  * Retries the allocation of shards of encrypted indices that ran out of allocation retries on a key
@@ -92,7 +90,6 @@ public final class KeyFailedShardRetrier implements Closeable {
 
     private static final int MAX_SHARDS_LOGGED = 5;
 
-    private final Client client;
     private final ClusterService clusterService;
     private final LongSupplier nowMillis;
     private final long checkIntervalMillis;
@@ -111,15 +108,13 @@ public final class KeyFailedShardRetrier implements Closeable {
      * {@link #start()}.
      *
      * @param settings the node settings
-     * @param client the client that requests reroutes
      * @param clusterService the cluster service whose state is checked and updated
      */
-    public KeyFailedShardRetrier(Settings settings, Client client, ClusterService clusterService) {
+    public KeyFailedShardRetrier(Settings settings, ClusterService clusterService) {
         this(
             ENABLED_SETTING.get(settings),
             CHECK_INTERVAL_SETTING.get(settings),
             INITIAL_BACKOFF_SETTING.get(settings),
-            client,
             clusterService,
             System::currentTimeMillis
         );
@@ -130,12 +125,10 @@ public final class KeyFailedShardRetrier implements Closeable {
         boolean enabled,
         TimeValue checkInterval,
         TimeValue initialBackoff,
-        Client client,
         ClusterService clusterService,
         LongSupplier nowMillis
     ) {
         this.enabled = enabled;
-        this.client = client;
         this.clusterService = clusterService;
         this.nowMillis = nowMillis;
         this.checkIntervalMillis = checkInterval.millis();
@@ -264,17 +257,20 @@ public final class KeyFailedShardRetrier implements Closeable {
         }
     }
 
-    // Asks the allocator to assign the shards whose failure count was reset. Doesn't reset any.
+    // Asks the allocator to assign the shards whose failure count was reset. Doesn't reset any. Uses the
+    // cluster manager's own reroute service, not a transport action, so it needs no request context.
     private void reroute() {
         synchronized (this) {
             rerouteNeeded = false;
         }
-        client.admin().cluster().reroute(new ClusterRerouteRequest(), ActionListener.wrap(response -> {}, e -> {
-            synchronized (KeyFailedShardRetrier.this) {
-                rerouteNeeded = true;
-            }
-            logger.warn("Reroute after resetting shards stuck on a key error failed; the next check retries it", e);
-        }));
+        clusterService
+            .getRerouteService()
+            .reroute("shards stuck on a key error were reset", Priority.NORMAL, ActionListener.wrap(state -> {}, e -> {
+                synchronized (KeyFailedShardRetrier.this) {
+                    rerouteNeeded = true;
+                }
+                logger.warn("Reroute after resetting shards stuck on a key error failed; the next check retries it", e);
+            }));
     }
 
     /**
