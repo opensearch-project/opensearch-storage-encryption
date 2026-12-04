@@ -38,6 +38,7 @@ import org.opensearch.index.store.action.GetIndexCountForKeyAction;
 import org.opensearch.index.store.action.TransportGetIndexCountForKeyAction;
 import org.opensearch.index.store.block_cache.BlockCache;
 import org.opensearch.index.store.block_loader.FileChannelCache;
+import org.opensearch.index.store.key.KeyFailedShardRetrier;
 import org.opensearch.index.store.key.MasterKeyHealthMonitor;
 import org.opensearch.index.store.key.NodeLevelKeyCache;
 import org.opensearch.index.store.key.ShardKeyResolverRegistry;
@@ -81,6 +82,7 @@ public class CryptoDirectoryPlugin extends Plugin implements IndexStorePlugin, E
         .boolSetting(CRYPTO_PLUGIN_ENABLED, false, Setting.Property.NodeScope, Setting.Property.Filtered, Setting.Property.Final);
 
     private NodeEnvironment nodeEnvironment;
+    private KeyFailedShardRetrier keyFailedShardRetrier;
     private final boolean enabled;
 
     // Static storage for remote store parameters (accessible by CryptoEngineFactory)
@@ -146,6 +148,8 @@ public class CryptoDirectoryPlugin extends Plugin implements IndexStorePlugin, E
                 CryptoDirectoryFactory.INDEX_KMS_ENC_CTX_SETTING,
                 CryptoDirectoryFactory.NODE_KEY_REFRESH_INTERVAL_SETTING,
                 CryptoDirectoryFactory.NODE_KEY_EXPIRY_INTERVAL_SETTING,
+                KeyFailedShardRetrier.CHECK_INTERVAL_SETTING,
+                KeyFailedShardRetrier.INITIAL_BACKOFF_SETTING,
                 CryptoDirectoryFactory.WRITE_CACHE_ENABLED_SETTING,
                 PoolSizeCalculator.NODE_POOL_SIZE_PERCENTAGE_SETTING,
                 PoolSizeCalculator.NODE_CACHE_TO_POOL_RATIO_SETTING,
@@ -225,6 +229,10 @@ public class CryptoDirectoryPlugin extends Plugin implements IndexStorePlugin, E
         // Start health monitoring now that everything is initialized
         MasterKeyHealthMonitor.start();
 
+        // On the elected cluster manager, retry shards that ran out of allocation retries on a key error
+        keyFailedShardRetrier = new KeyFailedShardRetrier(environment.settings(), client, clusterService);
+        keyFailedShardRetrier.start();
+
         // Pool resources are lazily initialized on first cryptofs shard creation
         // This prevents allocation on dedicated master nodes which never create shards
         CryptoDirectoryFactory.setNodeSettings(environment.settings());
@@ -241,6 +249,9 @@ public class CryptoDirectoryPlugin extends Plugin implements IndexStorePlugin, E
         }
 
         MasterKeyHealthMonitor.shutdown();
+        if (keyFailedShardRetrier != null) {
+            keyFailedShardRetrier.close();
+        }
         // Close shared pool resources if they were initialized
         // the shared pool is initialized only when at least one index
         // level enc enabled index is created.
